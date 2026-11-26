@@ -1,199 +1,589 @@
-/**
- * SSELib.cpp
- * @author kisslune 
- */
 
 #include "SSEHeader.h"
 #include "Util/Options.h"
+
+#include <cassert>
+#include <sstream>
+#include <string>
+#include <vector>
+#include <set>
 
 using namespace SVF;
 using namespace SVFUtil;
 using namespace llvm;
 using namespace z3;
 
-/// TODO: Implement your context-sensitive ICFG traversal here to traverse each program path (once for any loop) from
-/// You will need to collect each path from src node to snk node and then add the path to the `paths` set by
-/// calling the `collectAndTranslatePath` method, in which translatePath method is called.
-/// This implementation, slightly different from Assignment-1, requires ICFGNode* as the first argument.
-void SSE::reachability(const ICFGEdge* curEdge, const ICFGNode* snk) {
-    /// TODO: your code starts from here
+// ============================================================
+// 1. Context-sensitive ICFG path exploration
+// ============================================================
+
+void SSE::reachability(const ICFGEdge* curEdge,
+                       const ICFGNode* snk)
+{
+    const ICFGNode* node = curEdge->getDstNode();
+
+    ICFGEdgeStackPair state(curEdge, callstack);
+
+    // Visit an edge at most once in a given calling context.
+    if (visited.find(state) != visited.end())
+        return;
+
+    visited.insert(state);
+    path.push_back(curEdge);
+
+    if (node == snk)
+    {
+        collectAndTranslatePath();
+    }
+    else
+    {
+        for (const ICFGEdge* next : node->getOutEdges())
+        {
+            if (const CallCFGEdge* call =
+                    SVFUtil::dyn_cast<CallCFGEdge>(next))
+            {
+                const ICFGNode* site = call->getCallSite();
+
+                // Bound recursive calls by refusing to revisit
+                // the same call site in the active stack.
+                bool recursive = false;
+
+                for (const ICFGNode* frame : callstack)
+                {
+                    if (frame == site)
+                    {
+                        recursive = true;
+                        break;
+                    }
+                }
+
+                if (recursive)
+                    continue;
+
+                callstack.push_back(site);
+                reachability(next, snk);
+                callstack.pop_back();
+            }
+            else if (const RetCFGEdge* ret =
+                         SVFUtil::dyn_cast<RetCFGEdge>(next))
+            {
+                if (callstack.empty())
+                    continue;
+
+                if (callstack.back() != ret->getCallSite())
+                    continue;
+
+                const ICFGNode* saved = callstack.back();
+                callstack.pop_back();
+
+                reachability(next, snk);
+
+                callstack.push_back(saved);
+            }
+            else
+            {
+                reachability(next, snk);
+            }
+        }
+    }
+
+    path.pop_back();
+    visited.erase(state);
 }
 
-/// TODO: collect each path once this method is called during reachability analysis, and
-/// Collect each program path from the entry to each assertion of the program. In this function,
-/// you will need (1) add each path into the paths set; (2) call translatePath to convert each path into Z3 expressions.
-/// Note that translatePath returns true if the path is feasible, false if the path is infeasible; (3) If a path is feasible,
-/// you will need to call assertchecking to verify the assertion (which is the last ICFGNode of this path); (4) reset z3 solver.
-void SSE::collectAndTranslatePath() {
-    /// TODO: your code starts from here
+// ============================================================
+// 2. Collect, translate and verify one execution path
+// ============================================================
+
+void SSE::collectAndTranslatePath()
+{
+    if (path.empty())
+        return;
+
+    std::ostringstream stream;
+
+    for (const ICFGEdge* edge : path)
+    {
+        stream << edge->getDstNode()->getId();
+
+        if (SVFUtil::isa<CallCFGEdge>(edge))
+            stream << "C";
+        else if (SVFUtil::isa<RetCFGEdge>(edge))
+            stream << "R";
+        else
+            stream << "I";
+
+        stream << "->";
+    }
+
+    const std::string pathName = stream.str();
+
+    if (!paths.insert(pathName).second)
+        return;
+
+    // Every path must start with independent constraints
+    // and an independent symbolic memory state.
+    resetSolver();
+    z3Mgr->resetZ3ExprMap();
+
+    std::vector<const ICFGEdge*> currentPath = path;
+
+    bool feasible = translatePath(currentPath);
+
+    if (feasible && getSolver().check() == z3::sat)
+    {
+        const ICFGNode* sink =
+            currentPath.back()->getDstNode();
+
+        assertchecking(sink);
+    }
+
+    resetSolver();
+    z3Mgr->resetZ3ExprMap();
 }
 
-/// TODO: Implement handling of function calls
-void SSE::handleCall(const CallCFGEdge* calledge) {
-    /// TODO: your code starts from here
+// ============================================================
+// 3. Function call: actual arguments -> formal arguments
+// ============================================================
 
+void SSE::handleCall(const CallCFGEdge* callEdge)
+{
+    std::vector<expr> actualValues;
+
+    // Expressions are evaluated in the caller's context.
+    for (const CallPE* pe : callEdge->getCallPEs())
+    {
+        actualValues.push_back(
+            getZ3Expr(pe->getRHSVarID())
+        );
+    }
+
+    // Switch to the callee's context.
+    pushCallingCtx(callEdge->getCallSite());
+
+    size_t index = 0;
+
+    for (const CallPE* pe : callEdge->getCallPEs())
+    {
+        expr formal = getZ3Expr(pe->getLHSVarID());
+
+        addToSolver(formal == actualValues[index]);
+
+        ++index;
+    }
 }
 
-/// TODO: Implement handling of function returns
-void SSE::handleRet(const RetCFGEdge* retEdge) {
-    /// TODO: your code starts from here
+// ============================================================
+// 4. Function return: callee result -> caller result
+// ============================================================
 
+void SSE::handleRet(const RetCFGEdge* retEdge)
+{
+    const RetPE* retPE = retEdge->getRetPE();
+
+    if (retPE != nullptr)
+    {
+        // Read the return value in the callee context.
+        expr returned = getZ3Expr(retPE->getRHSVarID());
+
+        popCallingCtx();
+
+        // Assign to the receiver in the caller context.
+        expr receiver = getZ3Expr(retPE->getLHSVarID());
+
+        addToSolver(receiver == returned);
+    }
+    else
+    {
+        popCallingCtx();
+    }
 }
 
-/// TODO: Implement handling of branch statements inside a function
-/// Return true if the path is feasible, false otherwise.
-/// A given if/else branch on the ICFG looks like the following:
-///       	     ICFGNode1 (condition %cmp)
-///       	     1	/    \  0
-///       	  ICFGNode2   ICFGNode3
-/// edge->getCondition() returns the branch condition variable (%cmp) of type SVFValue* (for if/else) or a numeric condition variable (for switch).
-/// Given the condition variable, you could obtain the SVFVar ID via "edge->getCondition()->getId()"
-/// edge->getCondition() returns nullptr if this IntraCFGEdge is not a branch.
-/// edge->getSuccessorCondValue() returns the actual condition value (1/0 for if/else) when this branch/IntraCFGEdge is executed. For example, the successorCondValue is 1 on the edge from ICFGNode1 to ICFGNode2, and 0 on the edge from ICFGNode1 to ICFGNode3
-bool SSE::handleBranch(const IntraCFGEdge* edge) {
-    /// TODO: your code starts from here
-    return true;
+// ============================================================
+// 5. Conditional CFG edges
+// ============================================================
+
+bool SSE::handleBranch(const IntraCFGEdge* edge)
+{
+    if (edge->getCondition() == nullptr)
+        return true;
+
+    expr condition =
+        getZ3Expr(edge->getCondition()->getId());
+
+    expr expected =
+    getCtx().int_val(
+        static_cast<int64_t>(edge->getSuccessorCondValue())
+    );
+
+    addToSolver(condition == expected);
+
+    return getSolver().check() == z3::sat;
 }
 
-/// TODO: Translate AddrStmt, CopyStmt, LoadStmt, StoreStmt, GepStmt and CmpStmt
-/// Translate AddrStmt, CopyStmt, LoadStmt, StoreStmt, GepStmt, BinaryOPStmt, CmpStmt, SelectStmt, and PhiStmt
-bool SSE::handleNonBranch(const IntraCFGEdge* edge) {
+// ============================================================
+// 6. Translate individual SVF statements
+// ============================================================
+
+bool SSE::handleNonBranch(const IntraCFGEdge* edge)
+{
     const ICFGNode* dstNode = edge->getDstNode();
     const ICFGNode* srcNode = edge->getSrcNode();
-    DBOP(if(!SVFUtil::isa<CallICFGNode>(dstNode) && !SVFUtil::isa<RetICFGNode>(dstNode)) std::cout << "\n## Analyzing "<< dstNode->toString() << "\n");
 
-    for (const SVFStmt *stmt : dstNode->getSVFStmts())
+    for (const SVFStmt* stmt : dstNode->getSVFStmts())
     {
-        if (const AddrStmt *addr = SVFUtil::dyn_cast<AddrStmt>(stmt))
+        // ----------------------------------------------------
+        // AddrStmt: p = &object
+        // ----------------------------------------------------
+        if (const AddrStmt* addr =
+                SVFUtil::dyn_cast<AddrStmt>(stmt))
         {
-            // TODO: implement AddrStmt handler here
+            expr dst = getZ3Expr(addr->getLHSVarID());
+            expr address = getMemObjAddress(addr->getRHSVarID());
+
+            addToSolver(dst == address);
         }
-        else if (const CopyStmt *copy = SVFUtil::dyn_cast<CopyStmt>(stmt))
+
+        // ----------------------------------------------------
+        // CopyStmt: dst = src
+        // ----------------------------------------------------
+        else if (const CopyStmt* copy =
+                     SVFUtil::dyn_cast<CopyStmt>(stmt))
         {
-            // TODO: implement CopyStmt handler her
+            expr dst = getZ3Expr(copy->getLHSVarID());
+            expr src = getZ3Expr(copy->getRHSVarID());
+
+            addToSolver(dst == src);
         }
-        else if (const LoadStmt *load = SVFUtil::dyn_cast<LoadStmt>(stmt))
+
+        // ----------------------------------------------------
+        // LoadStmt: dst = *src
+        // ----------------------------------------------------
+        else if (const LoadStmt* load =
+                     SVFUtil::dyn_cast<LoadStmt>(stmt))
         {
-            // TODO: implement LoadStmt handler here
+            expr pointer = getZ3Expr(load->getRHSVarID());
+            expr result = getZ3Expr(load->getLHSVarID());
+
+            expr value = z3Mgr->loadValue(pointer);
+
+            addToSolver(result == value);
         }
-        else if (const StoreStmt *store = SVFUtil::dyn_cast<StoreStmt>(stmt))
+
+        // ----------------------------------------------------
+        // StoreStmt: *dst = src
+        // ----------------------------------------------------
+        else if (const StoreStmt* store =
+                     SVFUtil::dyn_cast<StoreStmt>(stmt))
         {
-            // TODO: implement StoreStmt handler here
+            expr pointer = getZ3Expr(store->getLHSVarID());
+            expr value = getZ3Expr(store->getRHSVarID());
+
+            z3Mgr->storeValue(pointer, value);
         }
-        else if (const GepStmt *gep = SVFUtil::dyn_cast<GepStmt>(stmt))
+
+        // ----------------------------------------------------
+        // GepStmt: field or array element address
+        // ----------------------------------------------------
+        else if (const GepStmt* gep =
+                     SVFUtil::dyn_cast<GepStmt>(stmt))
         {
-            // TODO: implement GepStmt handler here
+            expr base = getZ3Expr(gep->getRHSVarID());
+            expr dst = getZ3Expr(gep->getLHSVarID());
+
+            s32_t offset =
+                z3Mgr->getGepOffset(gep, callingCtx);
+
+            expr address =
+                z3Mgr->getGepObjAddress(
+                    base,
+                    static_cast<u32_t>(offset)
+                );
+
+            addToSolver(dst == address);
         }
-            /// Given a CmpStmt "r = a > b"
-            /// cmp->getOpVarID(0)/cmp->getOpVarID(1) returns the first/second operand, i.e., "a" and "b"
-            /// cmp->getResID() returns the result operand "r" and cmp->getPredicate() gives you the predicate ">"
-            /// Find the comparison predicates in "class CmpStmt:Predicate" under SVF/svf/include/SVFIR/SVFStatements.h
-            /// You are only required to handle integer predicates, including ICMP_EQ, ICMP_NE, ICMP_UGT, ICMP_UGE, ICMP_ULT, ICMP_ULE, ICMP_SGT, ICMP_SGE, ICMP_SLE, ICMP_SLT
-            /// We assume integer-overflow-free in this assignment
-        else if (const CmpStmt *cmp = SVFUtil::dyn_cast<CmpStmt>(stmt))
+
+        // ----------------------------------------------------
+        // CmpStmt: integer comparisons
+        // ----------------------------------------------------
+        else if (const CmpStmt* cmp =
+                     SVFUtil::dyn_cast<CmpStmt>(stmt))
         {
-            // TODO: implement CmpStmt handler here
+            expr lhs = getZ3Expr(cmp->getOpVarID(0));
+            expr rhs = getZ3Expr(cmp->getOpVarID(1));
+            expr result = getZ3Expr(cmp->getResID());
+
+            expr condition = getCtx().bool_val(false);
+
+            switch (cmp->getPredicate())
+            {
+                case CmpStmt::ICMP_EQ:
+                    condition = (lhs == rhs);
+                    break;
+
+                case CmpStmt::ICMP_NE:
+                    condition = (lhs != rhs);
+                    break;
+
+                case CmpStmt::ICMP_SGT:
+                case CmpStmt::ICMP_UGT:
+                    condition = (lhs > rhs);
+                    break;
+
+                case CmpStmt::ICMP_SGE:
+                case CmpStmt::ICMP_UGE:
+                    condition = (lhs >= rhs);
+                    break;
+
+                case CmpStmt::ICMP_SLT:
+                case CmpStmt::ICMP_ULT:
+                    condition = (lhs < rhs);
+                    break;
+
+                case CmpStmt::ICMP_SLE:
+                case CmpStmt::ICMP_ULE:
+                    condition = (lhs <= rhs);
+                    break;
+
+                default:
+                    assert(false &&
+                           "Unsupported comparison predicate");
+            }
+
+            addToSolver(
+                result == ite(
+                    condition,
+                    getCtx().int_val(1),
+                    getCtx().int_val(0)
+                )
+            );
         }
-        else if (const BinaryOPStmt *binary = SVFUtil::dyn_cast<BinaryOPStmt>(stmt))
+
+        // ----------------------------------------------------
+        // BinaryOPStmt: arithmetic and bitwise operations
+        // ----------------------------------------------------
+        else if (const BinaryOPStmt* binary =
+                     SVFUtil::dyn_cast<BinaryOPStmt>(stmt))
         {
-            expr op0 = getZ3Expr(binary->getOpVarID(0));
-            expr op1 = getZ3Expr(binary->getOpVarID(1));
-            expr res = getZ3Expr(binary->getResID());
+            expr lhs = getZ3Expr(binary->getOpVarID(0));
+            expr rhs = getZ3Expr(binary->getOpVarID(1));
+            expr result = getZ3Expr(binary->getResID());
+
             switch (binary->getOpcode())
             {
                 case BinaryOperator::Add:
-                    addToSolver(res == op0 + op1);
+                    addToSolver(result == lhs + rhs);
                     break;
+
                 case BinaryOperator::Sub:
-                    addToSolver(res == op0 - op1);
+                    addToSolver(result == lhs - rhs);
                     break;
+
                 case BinaryOperator::Mul:
-                    addToSolver(res == op0 * op1);
+                    addToSolver(result == lhs * rhs);
                     break;
+
                 case BinaryOperator::SDiv:
-                    addToSolver(res == op0 / op1);
+                    addToSolver(result == lhs / rhs);
                     break;
+
                 case BinaryOperator::SRem:
-                    addToSolver(res == op0 % op1);
+                    addToSolver(result == lhs % rhs);
                     break;
+
                 case BinaryOperator::Xor:
-                    addToSolver(res == bv2int(int2bv(32, op0) ^ int2bv(32, op1), 1));
+                    addToSolver(
+                        result == bv2int(
+                            int2bv(32, lhs) ^ int2bv(32, rhs),
+                            true
+                        )
+                    );
                     break;
+
                 case BinaryOperator::And:
-                    addToSolver(res == bv2int(int2bv(32, op0) & int2bv(32, op1), 1));
+                    addToSolver(
+                        result == bv2int(
+                            int2bv(32, lhs) & int2bv(32, rhs),
+                            true
+                        )
+                    );
                     break;
+
                 case BinaryOperator::Or:
-                    addToSolver(res == bv2int(int2bv(32, op0) | int2bv(32, op1), 1));
+                    addToSolver(
+                        result == bv2int(
+                            int2bv(32, lhs) | int2bv(32, rhs),
+                            true
+                        )
+                    );
                     break;
+
                 case BinaryOperator::AShr:
-                    addToSolver(res == bv2int(ashr(int2bv(32, op0), int2bv(32, op1)), 1));
+                    addToSolver(
+                        result == bv2int(
+                            ashr(
+                                int2bv(32, lhs),
+                                int2bv(32, rhs)
+                            ),
+                            true
+                        )
+                    );
                     break;
+
                 case BinaryOperator::Shl:
-                    addToSolver(res == bv2int(shl(int2bv(32, op0), int2bv(32, op1)), 1));
+                    addToSolver(
+                        result == bv2int(
+                            shl(
+                                int2bv(32, lhs),
+                                int2bv(32, rhs)
+                            ),
+                            true
+                        )
+                    );
                     break;
+
                 default:
-                    assert(false && "implement this part");
+                    assert(false &&
+                           "Unsupported binary operation");
             }
         }
-        else if (const BranchStmt *br = SVFUtil::dyn_cast<BranchStmt>(stmt))
+
+        // ----------------------------------------------------
+        // BranchStmt: handled by handleBranch()
+        // ----------------------------------------------------
+        else if (SVFUtil::isa<BranchStmt>(stmt))
         {
-            DBOP(std::cout << "\t skip handled when traversal Conditional IntraCFGEdge \n");
+            continue;
         }
-        else if (const SelectStmt *select = SVFUtil::dyn_cast<SelectStmt>(stmt)) {
-            expr res = getZ3Expr(select->getResID());
-            expr tval = getZ3Expr(select->getTrueValue()->getId());
-            expr fval = getZ3Expr(select->getFalseValue()->getId());
-            expr cond = getZ3Expr(select->getCondition()->getId());
-            addToSolver(res == ite(cond == getCtx().int_val(1), tval, fval));
+
+        // ----------------------------------------------------
+        // SelectStmt: result = condition ? true : false
+        // ----------------------------------------------------
+        else if (const SelectStmt* select =
+                     SVFUtil::dyn_cast<SelectStmt>(stmt))
+        {
+            expr result = getZ3Expr(select->getResID());
+
+            expr trueValue =
+                getZ3Expr(select->getTrueValue()->getId());
+
+            expr falseValue =
+                getZ3Expr(select->getFalseValue()->getId());
+
+            expr condition =
+                getZ3Expr(select->getCondition()->getId());
+
+            addToSolver(
+                result == ite(
+                    condition != getCtx().int_val(0),
+                    trueValue,
+                    falseValue
+                )
+            );
         }
-        else if (const PhiStmt *phi = SVFUtil::dyn_cast<PhiStmt>(stmt)) {
-            expr res = getZ3Expr(phi->getResID());
-            bool opINodeFound = false;
-            for(u32_t i = 0; i < phi->getOpVarNum(); i++){
-                assert(srcNode && "we don't have a predecessor ICFGNode?");
-                if (srcNode->getFun()->postDominate(srcNode->getBB(),phi->getOpICFGNode(i)->getBB()))
+
+        // ----------------------------------------------------
+        // PhiStmt: select the incoming predecessor value
+        // ----------------------------------------------------
+        else if (const PhiStmt* phi =
+                     SVFUtil::dyn_cast<PhiStmt>(stmt))
+        {
+            expr result = getZ3Expr(phi->getResID());
+
+            bool found = false;
+
+            for (u32_t i = 0; i < phi->getOpVarNum(); ++i)
+            {
+                const ICFGNode* incoming =
+                    phi->getOpICFGNode(i);
+
+                if (srcNode == nullptr ||
+                    srcNode->getBB() == nullptr ||
+                    incoming->getBB() == nullptr)
+                    continue;
+
+                if (srcNode->getFun()->postDominate(
+                        srcNode->getBB(),
+                        incoming->getBB()))
                 {
-                    expr ope = getZ3Expr(phi->getOpVar(i)->getId());
-                    addToSolver(res == ope);
-                    opINodeFound = true;
+                    expr value =
+                        getZ3Expr(phi->getOpVar(i)->getId());
+
+                    addToSolver(result == value);
+                    found = true;
+                    break;
                 }
             }
-            assert(opINodeFound && "predecessor ICFGNode of this PhiStmt not found?");
+
+            assert(found &&
+                   "Phi predecessor not found");
         }
     }
 
-    return true;
+    return getSolver().check() == z3::sat;
 }
 
-/// Traverse each program path
-bool SSE::translatePath(std::vector<const ICFGEdge*>& path) {
-    for (const ICFGEdge* edge : path) {
-        if (const IntraCFGEdge* intraEdge = SVFUtil::dyn_cast<IntraCFGEdge>(edge)) {
-            if (handleIntra(intraEdge) == false)
+// ============================================================
+// 7. Translate an entire execution path
+// ============================================================
+
+bool SSE::translatePath(std::vector<const ICFGEdge*>& edges)
+{
+    for (const ICFGEdge* edge : edges)
+    {
+        if (const IntraCFGEdge* intra =
+                SVFUtil::dyn_cast<IntraCFGEdge>(edge))
+        {
+            if (!handleIntra(intra))
                 return false;
         }
-        else if (const CallCFGEdge* call = SVFUtil::dyn_cast<CallCFGEdge>(edge)) {
+        else if (const CallCFGEdge* call =
+                     SVFUtil::dyn_cast<CallCFGEdge>(edge))
+        {
             handleCall(call);
         }
-        else if (const RetCFGEdge* ret = SVFUtil::dyn_cast<RetCFGEdge>(edge)) {
+        else if (const RetCFGEdge* ret =
+                     SVFUtil::dyn_cast<RetCFGEdge>(edge))
+        {
             handleRet(ret);
         }
         else
-            assert(false && "what other edges we have?");
+        {
+            assert(false && "Unexpected ICFG edge");
+        }
+
+        if (getSolver().check() != z3::sat)
+            return false;
     }
 
     return true;
 }
 
-/// Program entry
-void SSE::analyse() {
-    for (const ICFGNode* src : identifySources()) {
-        assert(SVFUtil::isa<GlobalICFGNode>(src) && "reachability should start with GlobalICFGNode!");
-        for (const ICFGNode* sink : identifySinks()) {
-            const IntraCFGEdge startEdge(nullptr, const_cast<ICFGNode*>(src));
-            /// start traversing from the entry to each assertion and translate each path
-            reachability(&startEdge, sink);
+// ============================================================
+// 8. Start analysis from the global entry node
+// ============================================================
+
+void SSE::analyse()
+{
+    for (const ICFGNode* source : identifySources())
+    {
+        assert(SVFUtil::isa<GlobalICFGNode>(source));
+
+        for (const ICFGNode* sink : identifySinks())
+        {
+            visited.clear();
+            callstack.clear();
+            path.clear();
+
             resetSolver();
+            z3Mgr->resetZ3ExprMap();
+
+            const IntraCFGEdge startEdge(
+                nullptr,
+                const_cast<ICFGNode*>(source)
+            );
+
+            reachability(&startEdge, sink);
         }
     }
 }
